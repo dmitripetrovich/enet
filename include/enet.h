@@ -75,6 +75,7 @@
     #ifndef  __GNUC__
     #pragma comment(lib, "ws2_32.lib")
     #pragma comment(lib, "winmm.lib")
+    #pragma comment(lib, "advapi32.lib")
     #endif
     #endif
 
@@ -155,6 +156,15 @@
     #include <string.h>
     #include <errno.h>
     #include <fcntl.h>
+    #include <stdlib.h>
+
+    #ifdef __linux__
+    #include <sys/syscall.h>
+    #endif
+
+    #ifndef O_CLOEXEC
+    #define O_CLOEXEC 0
+    #endif
 
     #ifdef __APPLE__
     #include <mach/clock.h>
@@ -1065,6 +1075,7 @@ extern "C" {
     extern   void       enet_host_bandwidth_throttle(ENetHost *);
     extern  enet_uint64 enet_host_random_seed(void);
     extern  enet_uint32 enet_host_random(ENetHost *);
+    extern  int         enet_random_bytes(void *, size_t);
 
     ENET_API int                 enet_peer_send(ENetPeer *, enet_uint8, ENetPacket *);
     ENET_API ENetPacket *        enet_peer_receive(ENetPeer *, enet_uint8 * channelID);
@@ -2845,8 +2856,7 @@ extern "C" {
             ENetBuffer buffer;
 
             buffer.data       = host->packetData[0];
-            // buffer.dataLength = sizeof (host->packetData[0]);
-            buffer.dataLength = host->mtu;
+            buffer.dataLength = sizeof (host->packetData[0]);
 
             receivedLength    = enet_socket_receive(host->socket, &host->receivedAddress, &buffer, 1);
 
@@ -2896,7 +2906,7 @@ extern "C" {
             }
         }
 
-        return -1;
+        return 0;
     } /* enet_protocol_receive_incoming_commands */
 
     static void enet_protocol_send_acknowledgements(ENetHost *host, ENetPeer *peer) {
@@ -3097,7 +3107,7 @@ extern "C" {
                 host->headerFlags |= ENET_PROTOCOL_HEADER_FLAG_SENT_TIME;
                 peer->reliableDataInTransit += outgoingCommand->fragmentLength;
             } else {
-                if (outgoingCommand->packet != NULL && outgoingCommand->fragmentOffset == 0) {
+                if (outgoingCommand->packet != NULL && outgoingCommand->fragmentOffset == 0 && !(outgoingCommand->packet->flags & ENET_PACKET_FLAG_UNTHROTTLED)) {
                     peer->packetThrottleCounter += ENET_PEER_PACKET_THROTTLE_COUNTER;
                     peer->packetThrottleCounter %= ENET_PEER_PACKET_THROTTLE_SCALE;
 
@@ -3185,7 +3195,7 @@ extern "C" {
         ];
         ENetProtocolHeader *header = (ENetProtocolHeader *) headerData;
         int sentLength = 0;
-        size_t shouldCompress = 0;
+        size_t shouldCompress = 0, headerExtra = 0;
         ENetList sentUnreliableCommands;
         int sendPass = 0, continueSending = 0;
         ENetPeer *currentPeer;
@@ -3203,7 +3213,13 @@ extern "C" {
                 host->headerFlags  = 0;
                 host->commandCount = 0;
                 host->bufferCount  = 1;
-                host->packetSize   = sizeof(ENetProtocolHeader);
+                headerExtra = host->checksum != NULL ? sizeof(enet_uint32) : 0;
+#ifdef ENET_USE_MORE_PEERS
+                if (currentPeer->outgoingPeerID > 0x07FF && currentPeer->outgoingPeerID < ENET_PROTOCOL_MAXIMUM_PEER_ID) {
+                    headerExtra += sizeof(enet_uint8);
+                }
+#endif
+                host->packetSize = sizeof(ENetProtocolHeader) + headerExtra;
 
                 if (!enet_list_empty(&currentPeer->acknowledgements)) {
                     enet_protocol_send_acknowledgements(host, currentPeer);
@@ -3271,7 +3287,7 @@ extern "C" {
 
                 shouldCompress = 0;
                 if (host->compressor.context != NULL && host->compressor.compress != NULL) {
-                    size_t originalSize = host->packetSize - sizeof(ENetProtocolHeader),
+                    size_t originalSize = host->packetSize - sizeof(ENetProtocolHeader) - headerExtra,
                       compressedSize    = host->compressor.compress(host->compressor.context, &host->buffers[1], host->bufferCount - 1, originalSize, host->packetData[1], originalSize);
                     if (compressedSize > 0 && compressedSize < originalSize) {
                         host->headerFlags |= ENET_PROTOCOL_HEADER_FLAG_COMPRESSED;
@@ -3761,7 +3777,7 @@ extern "C" {
                 fragment->command.sendFragment.fragmentCount  = ENET_HOST_TO_NET_32(fragmentCount);
                 fragment->command.sendFragment.fragmentNumber = ENET_HOST_TO_NET_32(fragmentNumber);
                 fragment->command.sendFragment.totalLength    = ENET_HOST_TO_NET_32(packet->dataLength);
-                fragment->command.sendFragment.fragmentOffset = ENET_NET_TO_HOST_32(fragmentOffset);
+                fragment->command.sendFragment.fragmentOffset = ENET_HOST_TO_NET_32(fragmentOffset);
 
                 enet_list_insert(enet_list_end(&fragments), fragment);
             }
@@ -4710,8 +4726,13 @@ extern "C" {
     }
 
     enet_uint32 enet_host_random(ENetHost * host) {
+        enet_uint32 n;
+        if (enet_random_bytes(&n, sizeof(n)) == 0) {
+            return n;
+        }
+
         /* Mulberry32 by Tommy Ettinger */
-        enet_uint32 n = (host->randomSeed += 0x6D2B79F5U);
+        n = (host->randomSeed += 0x6D2B79F5U);
         n = (n ^ (n >> 15)) * (n | 1U);
         n ^= n + (n ^ (n >> 7)) * (n | 61U);
         return n ^ (n >> 14);
@@ -5599,8 +5620,55 @@ extern "C" {
 
     void enet_deinitialize(void) {}
 
+    int enet_random_bytes(void *data, size_t size) {
+    #if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__DragonFly__)
+        arc4random_buf(data, size);
+        return 0;
+    #else
+        enet_uint8 *bytes = (enet_uint8 *) data;
+        int file = -1;
+
+        while (size > 0) {
+            ssize_t got;
+        #if defined(__linux__) && defined(SYS_getrandom)
+            got = syscall(SYS_getrandom, bytes, size, 0);
+            if (got < 0 && errno == ENOSYS)
+        #endif
+            {
+                if (file < 0 && (file = open("/dev/urandom", O_RDONLY | O_CLOEXEC)) < 0) {
+                    return -1;
+                }
+
+                got = read(file, bytes, size);
+            }
+
+            if (got < 0 && errno == EINTR) {
+                continue;
+            }
+
+            if (got <= 0) {
+                if (file >= 0) {
+                    close(file);
+                }
+
+                return -1;
+            }
+
+            bytes += got;
+            size  -= (size_t) got;
+        }
+
+        if (file >= 0) {
+            close(file);
+        }
+
+        return 0;
+    #endif
+    }
+
     enet_uint64 enet_host_random_seed(void) {
-        return (enet_uint64) time(NULL);
+        enet_uint64 seed;
+        return enet_random_bytes(&seed, sizeof(seed)) == 0 ? seed : (enet_uint64) time(NULL);
     }
 
     int enet_address_set_host_ip_old(ENetAddress *address, const char *name) {
@@ -6059,8 +6127,12 @@ extern "C" {
         recvLength = recvmsg(socket, &msgHdr, MSG_NOSIGNAL);
 
         if (recvLength == -1) {
-            if (errno == EWOULDBLOCK) {
+            if (errno == EWOULDBLOCK || errno == EAGAIN) {
                 return 0;
+            }
+
+            if (errno == EINTR) {
+                return -2;
             }
 
             return -1;
@@ -6190,8 +6262,28 @@ extern "C" {
         WSACleanup();
     }
 
+    __declspec(dllimport) unsigned char __stdcall SystemFunction036(void *buffer, unsigned long length);
+
+    int enet_random_bytes(void *data, size_t size) {
+        enet_uint8 *bytes = (enet_uint8 *) data;
+
+        while (size > 0) {
+            unsigned long chunk = size > 0x10000000 ? 0x10000000 : (unsigned long) size;
+
+            if (!SystemFunction036(bytes, chunk)) {
+                return -1;
+            }
+
+            bytes += chunk;
+            size  -= chunk;
+        }
+
+        return 0;
+    }
+
     enet_uint64 enet_host_random_seed(void) {
-        return (enet_uint64) timeGetTime();
+        enet_uint64 seed;
+        return enet_random_bytes(&seed, sizeof(seed)) == 0 ? seed : (enet_uint64) timeGetTime();
     }
 
 #ifdef ENET_IPV4_ONLY
