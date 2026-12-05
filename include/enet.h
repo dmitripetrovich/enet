@@ -6309,12 +6309,16 @@ extern "C" {
             return -1;
         }
 
+#ifndef ENET_NO_TIMER_PERIOD
         timeBeginPeriod(1);
+#endif
         return 0;
     }
 
     void enet_deinitialize(void) {
+#ifndef ENET_NO_TIMER_PERIOD
         timeEndPeriod(1);
+#endif
         WSACleanup();
     }
 
