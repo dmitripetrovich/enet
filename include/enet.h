@@ -5427,6 +5427,28 @@ extern "C" {
 
     static int enet_ipv4_fallback = 0;
 
+    static int enet_address_parse_ip(ENetAddress *address, const char *name) {
+        struct in_addr v4;
+        struct in6_addr v6;
+
+        if (inet_pton(AF_INET, name, &v4) == 1) {
+            enet_uint8 *host = (enet_uint8 *) &address->host;
+            memset(host, 0, sizeof(address->host));
+            host[10] = 0xFF;
+            host[11] = 0xFF;
+            memcpy(host + 12, &v4, 4);
+            address->sin6_scope_id = 0;
+            return 0;
+        }
+
+        if (inet_pton(AF_INET6, name, &v6) == 1) {
+            address->host = v6;
+            return 0;
+        }
+
+        return -1;
+    }
+
     static int enet_address_to_sockaddr(const ENetAddress *address, struct sockaddr_storage *out, socklen_t *length) {
         static const enet_uint8 mapped[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF };
         static const enet_uint8 any[16] = { 0 };
@@ -5727,13 +5749,15 @@ extern "C" {
         return enet_random_bytes(&seed, sizeof(seed)) == 0 ? seed : (enet_uint64) time(NULL);
     }
 
+#ifdef ENET_IPV4_ONLY
     int enet_address_set_host_ip_old(ENetAddress *address, const char *name) {
-        if (!inet_pton(AF_INET6, name, &address->host)) {
-            return -1;
-        }
-
-        return 0;
+        return inet_pton(AF_INET, name, &address->host) == 1 ? 0 : -1;
     }
+#else
+    int enet_address_set_host_ip_old(ENetAddress *address, const char *name) {
+        return enet_address_parse_ip(address, name);
+    }
+#endif
 
 #ifdef ENET_IPV4_ONLY
     int enet_address_set_host_old(ENetAddress *address, const char *name) {
@@ -6409,27 +6433,7 @@ extern "C" {
     }
 #else
     int enet_address_set_host_ip_old(ENetAddress *address, const char *name) {
-        enet_uint8 vals[4] = { 0, 0, 0, 0 };
-        int i;
-
-        for (i = 0; i < 4; ++i) {
-            const char *next = name + 1;
-            if (*name != '0') {
-                long val = strtol(name, (char **) &next, 10);
-                if (val < 0 || val > 255 || next == name || next - name > 3) {
-                    return -1;
-                }
-                vals[i] = (enet_uint8) val;
-            }
-
-            if (*next != (i < 3 ? '.' : '\0')) {
-                return -1;
-            }
-            name = next + 1;
-        }
-
-        memcpy(&address->host, vals, sizeof(enet_uint32));
-        return 0;
+        return enet_address_parse_ip(address, name);
     }
 
     int enet_address_set_host_old(ENetAddress *address, const char *name) {
@@ -6437,11 +6441,7 @@ extern "C" {
         hostEntry = gethostbyname(name);
 
         if (hostEntry == NULL || hostEntry->h_addrtype != AF_INET) {
-            if (!inet_pton(AF_INET6, name, &address->host)) {
-                return -1;
-            }
-
-            return 0;
+            return enet_address_set_host_ip_old(address, name);
         }
 
         ((enet_uint32 *)&address->host.s6_addr)[0] = 0;
