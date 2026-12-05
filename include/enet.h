@@ -4624,7 +4624,7 @@ extern "C" {
         }
 #endif
 
-        if (host->socket == ENET_SOCKET_NULL || (address != NULL && enet_socket_bind(host->socket, address) < 0)) {
+        if (host->socket == ENET_SOCKET_NULL || enet_socket_bind(host->socket, address) < 0) {
             if (host->socket != ENET_SOCKET_NULL) {
                 enet_socket_destroy(host->socket);
             }
@@ -4643,7 +4643,7 @@ extern "C" {
         enet_socket_set_option(host->socket, ENET_SOCKOPT_IPV6_V6ONLY, 0);
 #endif
 
-        if (address != NULL && enet_socket_get_address(host->socket, &host->address) < 0) {
+        if (enet_socket_get_address(host->socket, &host->address) < 0 && address != NULL) {
             host->address = *address;
         }
 
