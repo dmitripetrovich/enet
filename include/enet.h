@@ -2613,6 +2613,9 @@ extern "C" {
         peerID   &= ~(ENET_PROTOCOL_HEADER_FLAG_MASK | ENET_PROTOCOL_HEADER_SESSION_MASK);
 
         headerSize = (flags & ENET_PROTOCOL_HEADER_FLAG_SENT_TIME ? sizeof(ENetProtocolHeader) : sizeof(ENetProtocolHeaderMinimal));
+        if (host->receivedDataLength < headerSize) {
+            return 0;
+        }
 
 #ifdef ENET_USE_MORE_PEERS
         if (flags & ENET_PROTOCOL_HEADER_FLAG_PEER_EXTRA) {
