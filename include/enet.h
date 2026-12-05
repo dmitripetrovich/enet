@@ -6687,7 +6687,13 @@ extern "C" {
             NULL,
             NULL) == SOCKET_ERROR
         ) {
-            return (WSAGetLastError() == WSAEWOULDBLOCK) ? 0 : -1;
+            switch (WSAGetLastError()) {
+                case WSAEWOULDBLOCK:
+                case WSAECONNRESET:
+                    return 0;
+                default:
+                    return -1;
+            }
         }
 
         return (int) sentLength;
@@ -6715,8 +6721,8 @@ extern "C" {
         ) {
             switch (WSAGetLastError()) {
                 case WSAEWOULDBLOCK:
-                case WSAECONNRESET:
                     return 0;
+                case WSAECONNRESET:
                 case WSAEINTR:
                 case WSAEMSGSIZE:
                     return -2;
